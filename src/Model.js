@@ -25,8 +25,15 @@ function escapeIdentifier(identifier) {
 
   const parts = identifier.trim().split('.');
 
-  return parts.map(part => {
-    if (part === '*') return '*';
+  return parts.map((part, index) => {
+    // Wildcard hanya boleh di posisi terakhir
+    if (part === '*') {
+      if (index !== parts.length - 1) {
+        throw new Error(`Invalid SQL identifier: ${identifier}`);
+      }
+
+      return '*';
+    }
 
     if (!/^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(part)) {
       throw new Error(`Invalid SQL identifier: ${identifier}`);
@@ -100,7 +107,11 @@ function normalizeWhereOperator(operator) {
 }
 
 function escapeHavingExpression(expression) {
-  const match = expression.match(
+  if (typeof expression !== 'string' || !expression.trim()) {
+    throw new TypeError('HAVING expression harus berupa string');
+  }
+
+  const match = expression.trim().match(
     /^((?:(?:COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(?:\*|[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*)\s*\))|(?:[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*))\s*(=|!=|<>|>=|<=|>|<|LIKE|NOT LIKE)\s*\?$/i
   );
 
@@ -129,14 +140,30 @@ function escapeHavingExpression(expression) {
 }
 
 function aggregateQuery(builder, fn, column = '*', alias = 'total') {
+  const allowedFunctions = [
+    'COUNT', 'SUM', 'AVG', 'MIN', 'MAX'
+  ];
+
+  fn = String(fn).toUpperCase();
+
+  if (!allowedFunctions.includes(fn)) {
+    throw new Error(`Invalid aggregate function: ${fn}`);
+  }
+
   const safeColumn = column === '*'
     ? '*'
     : escapeIdentifier(column);
 
-  const safeAlias = escapeIdentifier(alias);
+  if (
+    typeof alias !== 'string' ||
+    !/^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(alias)
+  ) {
+    throw new Error(`Invalid aggregate alias: ${alias}`);
+  }
 
   const query = builder.clone();
-  query._select = `${fn}(${safeColumn}) AS ${safeAlias}`;
+
+  query._select = `${fn}(${safeColumn}) AS ${escapeIdentifier(alias)}`;
 
   const runner = query.conn || getDefaultDb();
 
@@ -168,31 +195,62 @@ class Model {
   //update select;
   select(columns = '*') {
     if (typeof columns === 'string') {
-      this._select = this._wrapIfNeeded(columns);
-    } else if (Array.isArray(columns)) {
+      // Kompatibilitas v1: string langsung dianggap SQL expression
+      this._select = columns;
+
+   } else if (Array.isArray(columns)) {
       this._select = columns
-        .map(col => this._wrapIfNeeded(col))
+        .map(col => {
+          if (typeof col !== 'string' || !col.trim()) {
+            throw new TypeError('SELECT column harus berupa string');
+          }
+
+          return this._wrapIfNeeded(col);
+        })
         .join(', ');
+
     } else if (typeof columns === 'object' && columns !== null) {
       this._select = Object.entries(columns)
         .map(([col, alias]) => {
+          if (
+            typeof alias !== 'string' ||
+            !/^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(alias)
+          ) {
+            throw new Error(`Invalid SELECT alias: ${alias}`);
+          }
+
           const expression = col.trim();
 
-          // Kompatibilitas v1: izinkan subquery SQL dalam tanda kurung
-          const isRawExpression =
+          const isRawSubquery =
             expression.startsWith('(') &&
             expression.endsWith(')');
 
-          const safeExpression = isRawExpression
+          const safeExpression = isRawSubquery
             ? expression
             : this._wrapIfNeeded(expression);
 
           return `${safeExpression} AS ${escapeIdentifier(alias)}`;
         })
         .join(', ');
+
     } else {
       this._select = '*';
     }
+
+    return this;
+  }
+  /*───────── SELECT RAW ─────────*/
+
+  /*Model('users')
+    .selectRaw('NOW() AS current_time')
+    .get();*/
+
+  selectRaw(sql) {
+    if (typeof sql !== 'string' || !sql.trim()) {
+      throw new TypeError('SELECT raw harus berupa string');
+    }
+
+    this._select = sql.trim();
 
     return this;
   }
@@ -204,13 +262,22 @@ class Model {
 
     const value = col.trim();
 
-    // Izinkan fungsi agregat yang didukung
+    // Identifier biasa
+    if (
+      value === '*' ||
+      /^[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*|\.\*)*$/.test(value)
+    ) {
+      return escapeIdentifier(value);
+    }
+
+    // Fungsi agregat yang didukung
     const aggregate = value.match(
       /^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)?)\s*\)(?:\s+AS\s+([a-zA-Z_][a-zA-Z0-9_$]*))?$/i
     );
 
     if (aggregate) {
       const fn = aggregate[1].toUpperCase();
+
       const column = aggregate[2] === '*'
         ? '*'
         : escapeIdentifier(aggregate[2]);
@@ -222,8 +289,17 @@ class Model {
       return `${fn}(${column})${alias}`;
     }
 
-    // Selain ekspresi agregat, wajib identifier valid
-    return escapeIdentifier(value);
+    // Fungsi DATE untuk kompatibilitas v1
+    const dateFunction = value.match(
+      /^DATE\s*\(\s*([a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)?)\s*\)$/i
+    );
+
+    if (dateFunction) {
+      escapeIdentifier(dateFunction[1]); // Validasi identifier
+      return value;
+    }
+
+    throw new Error(`Invalid SELECT expression: ${value}`);
   }
 
   /*───────── JOIN ─────────*/
@@ -236,6 +312,26 @@ class Model {
     this._joins += ` LEFT JOIN ${escapeTableReference(table)} ON ${escapeJoinCondition(on)}`;
     return this;
   }
+
+
+  joinRaw(table, on) {
+    if (typeof on !== 'string' || !on.trim()) {
+      throw new TypeError('JOIN raw condition harus berupa string');
+    }
+
+    this._joins += ` INNER JOIN ${escapeTableReference(table)} ON ${on.trim()}`;
+    return this;
+  }
+
+  leftJoinRaw(table, on) {
+    if (typeof on !== 'string' || !on.trim()) {
+      throw new TypeError('LEFT JOIN raw condition harus berupa string');
+    }
+
+    this._joins += ` LEFT JOIN ${escapeTableReference(table)} ON ${on.trim()}`;
+    return this;
+  }
+
 
   /*───────── WHERE ─────────*/
 
@@ -475,11 +571,17 @@ class Model {
     return this;
   }
 
+  
   having(cond, val) {
+    if (val === undefined) {
+      throw new TypeError('HAVING membutuhkan nilai parameter');
+    }
+
     this._having = ` HAVING ${escapeHavingExpression(cond)}`;
     this._values.push(val);
     return this;
   }
+
 
   orderBy(col, dir = 'ASC') {
     const safeCol = escapeIdentifier(col);
@@ -547,6 +649,40 @@ class Model {
     return this;
   }
 
+
+  groupByRaw(expression) {
+    if (typeof expression !== 'string' || !expression.trim()) {
+      throw new TypeError('GROUP BY raw harus berupa string');
+    }
+
+    this._groupBy = ` GROUP BY ${expression.trim()}`;
+    return this;
+  }
+
+  havingRaw(expression, values = []) {
+    if (typeof expression !== 'string' || !expression.trim()) {
+      throw new TypeError('HAVING raw harus berupa string');
+    }
+
+    if (!Array.isArray(values)) {
+      throw new TypeError('HAVING raw values harus berupa array');
+    }
+
+    this._having = ` HAVING ${expression.trim()}`;
+    this._values.push(...values);
+    return this;
+  }
+
+  orderByRaw(expression) {
+    if (typeof expression !== 'string' || !expression.trim()) {
+      throw new TypeError('ORDER BY raw harus berupa string');
+    }
+
+    this._orderBy = ` ORDER BY ${expression.trim()}`;
+    return this;
+  }
+
+
   /*──────────── preped Param ──────────
   │ prependParam(value) – menambahkan nilai ke awal array _values
   |
@@ -573,50 +709,60 @@ class Model {
   │  – duplikasi state builder (berguna untuk count(), exists(), dsb.)
   ───────────────────────────*/
   clone() {
-  const dup = new Model(this.table, this.conn);
+    const dup = new Model(this.table, this.conn);
 
-  dup._select = Array.isArray(this._select)
-    ? [...this._select]
-    : this._select;
+    dup._select = Array.isArray(this._select)
+      ? [...this._select]
+      : this._select;
 
-  dup._joins = Array.isArray(this._joins)
-    ? [...this._joins]
-    : this._joins;
+    dup._joins = Array.isArray(this._joins)
+      ? [...this._joins]
+      : this._joins;
 
-  dup._wheres = Array.isArray(this._wheres)
-    ? [...this._wheres]
-    : this._wheres;
+    dup._wheres = Array.isArray(this._wheres)
+      ? [...this._wheres]
+      : this._wheres;
 
-  dup._groupBy = Array.isArray(this._groupBy)
-    ? [...this._groupBy]
-    : this._groupBy;
+    dup._groupBy = Array.isArray(this._groupBy)
+      ? [...this._groupBy]
+      : this._groupBy;
 
-  dup._having = Array.isArray(this._having)
-    ? [...this._having]
-    : this._having;
+    dup._having = Array.isArray(this._having)
+      ? [...this._having]
+      : this._having;
 
-  dup._orderBy = Array.isArray(this._orderBy)
-    ? [...this._orderBy]
-    : this._orderBy;
+    dup._orderBy = Array.isArray(this._orderBy)
+      ? [...this._orderBy]
+      : this._orderBy;
 
-  dup._limit = this._limit;
-  dup._values = [...this._values];
+    dup._limit = this._limit;
+    dup._values = [...this._values];
 
-  dup._withs = this._withs.map(rel => ({
-    ...rel,
-    ...(Array.isArray(rel.select) && {
-      select: [...rel.select]
-    }),
-    ...(rel.alias && {
-      alias: { ...rel.alias }
-    })
-  }));
+    dup._withs = this._withs.map(rel => ({
+      ...rel,
 
-  dup._auditTable = this._auditTable;
-  dup._auditMeta = { ...this._auditMeta };
+      ...(Array.isArray(rel.select) && {
+        select: [...rel.select]
+      }),
 
-  return dup;
-}
+      ...(Array.isArray(rel.params) && {
+        params: [...rel.params]
+      }),
+
+      ...(rel.alias && {
+        alias: { ...rel.alias }
+      })
+    }));
+
+    // Konfigurasi audit
+    dup._auditTable = this._auditTable;
+    dup._auditMeta = { ...this._auditMeta };
+
+    // Konteks transaksi
+    dup._inTransaction = this._inTransaction;
+
+    return dup;
+  }
 
   /*───────────────────────────
   │ BUILD & DEBUG
@@ -639,18 +785,20 @@ class Model {
   /*───────────────────────────
   │ GETTERS
   ───────────────────────────*/
-  async get() { 
-    const relations = [...this._withs];
+  async _loadRelations(rows, relations = []) {
+    if (!relations.length || !rows.length) return rows;
 
-    const [r]=await (this.conn || getDefaultDb()).query(this._buildSQL(),this._values); 
-
-    this._reset(); 
-
-    // --- Handle relasi hasMany : inject array---
-    if (relations.length && r.length) {
+    // Pindahkan ke sini seluruh blok pemrosesan relasi
+    // dari get(), mulai dari:
+    // // --- Handle relasi hasMany
+    //
+    // sampai:
+    // // --- Handle relasi hasOne
+     // --- Handle relasi hasMany : inject array---
+    if (relations.length && rows.length) {
       for (const rel of relations) {
         if (rel.type === 'hasMany') {
-          const localValues = [...new Set(r.map(r => r[rel.localKey]))];
+          const localValues = [...new Set(rows.map(r => r[rel.localKey]))];
           if (localValues.length === 0) continue;
   
           // Build query child
@@ -676,7 +824,7 @@ class Model {
           const groupedChildren = groupBy(children, rel.foreignKey);
 
           // Inject hasil relasi ke tiap row
-          for (const row of r) {
+          for (const row of rows) {
             row[rel.name] = groupedChildren.get(row[rel.localKey]) || [];
           }
         }
@@ -686,7 +834,7 @@ class Model {
     // ---- Handle Relasi Belongsto : inject 1 objek ---
     for (const rel of relations) {
       if (rel.type === 'belongsTo') {
-        const foreignValues = [...new Set(r.map(r => r[rel.foreignKey]))];
+        const foreignValues = [...new Set(rows.map(r => r[rel.foreignKey]))];
         if (foreignValues.length === 0) continue;
     
         // Ambil data parent
@@ -710,7 +858,7 @@ class Model {
           parents.map(parent => [parent[rel.ownerKey], parent])
         );
 
-        for (const row of r) {
+        for (const row of rows) {
           row[rel.name] = parentMap.get(row[rel.foreignKey]) || null;
         }
       }
@@ -719,19 +867,29 @@ class Model {
     // --- Handle relasi hasManyRaw : inject array hasil dari subquery manual ---
     for (const rel of relations) {
       if (rel.type === 'hasManyRaw') {
-        const localValues = [...new Set(r.map(row => row[rel.localKey]))];
-        if (localValues.length === 0) continue;
-    
+        const localValues = [...new Set(rows.map(row => row[rel.localKey]))];
+        if (localValues.length === 0) continue;    
+       
         const inClause = localValues.map(() => '?').join(',');
+
         const query = `
           SELECT * FROM (${rel.sql}) AS sub
           WHERE ${escapeIdentifier(rel.foreignKey)} IN (${inClause})
         `;
-        const [children] = await (this.conn || getDefaultDb()).query(query, localValues);
-    
+
+        const params = [
+          ...(rel.params || []),
+          ...localValues
+        ];
+
+        const [children] = await (this.conn || getDefaultDb()).query(
+          query,
+          params
+        );
+
         // Inject relasi ke masing-masing row
         const groupedChildren = groupBy(children, rel.foreignKey);
-        for (const row of r) {
+        for (const row of rows) {
           row[rel.name] = groupedChildren.get(row[rel.localKey]) || [];
         }
       }
@@ -740,7 +898,7 @@ class Model {
     // --- Handle relasi hasOne : inject 1 objek anak ---
     for (const rel of relations) {
       if (rel.type === 'hasOne') {
-        const localValues = [...new Set(r.map(row => row[rel.localKey]))];
+        const localValues = [...new Set(rows.map(row => row[rel.localKey]))];
         if (localValues.length === 0) continue;
     
         let childQuery = new Model(rel.relationName, this.conn).whereIn(rel.foreignKey, localValues);
@@ -762,13 +920,28 @@ class Model {
           children.map(child => [child[rel.foreignKey], child])
         );
 
-        for (const row of r) {
+        for (const row of rows) {
           row[rel.name] = childMap.get(row[rel.localKey]) || null;
         }
       }
     }
-    
-    return r; 
+
+    return rows;
+  }
+
+  async get() {
+    const relations = [...this._withs];
+
+    const [rows] = await (this.conn || getDefaultDb()).query(
+      this._buildSQL(),
+      this._values
+    );
+
+    await this._loadRelations(rows, relations);
+
+    this._reset();
+
+    return rows;
   }
   
   async first() {
@@ -777,20 +950,11 @@ class Model {
 
     const r = await query.get();
 
+    this._reset();
+
     return Array.isArray(r) && r.length ? r[0] : null;
   }
 
-  /* -- contoh penggunaan relasi
-  Model('users')             // ✅ Tabel utama (yang punya relasi)
-    .with('profile', {       // ✅ Alias relasi yang nanti muncul di hasil (akan jadi `user.profile`)
-      type: 'hasOne',        // ✅ Jenis relasi (inject satu objek anak) hasOne/belongsTo/hasMany
-      relationName: 'user_profiles',  // ✅ Nama tabel relasi (anak)
-      foreignKey: 'user_id',          // ✅ Kolom `user_id` di tabel `user_profiles` (anak)
-      localKey: 'id',                 // ✅ Kolom `id` di tabel `users` (induk)
-      select: ['id', 'user_id', 'alamat', 'telp']  // ✅ Kolom-kolom yang diambil dari relasi
-    })
-
-  ------------------*/
  
   /*───────────────────────────
   │ EXISTS – boolean cepat 🔹 NEW
@@ -798,7 +962,6 @@ class Model {
   async exists() {
     const query = this.clone();
 
-    // SELECT 1 adalah ekspresi SQL, bukan identifier
     query._select = '1';
     query.limit(1);
 
@@ -809,7 +972,11 @@ class Model {
       query._values
     );
 
-    return rows.length > 0;
+    const result = rows.length > 0;
+
+    this._reset();
+
+    return result;
   }
 
   /*───────────────────────────
@@ -819,7 +986,11 @@ class Model {
     const query = this.clone().select(column);
     const rows = await query.get();
 
-    return rows.map(row => row[column]);
+    const result = rows.map(row => row[column]);
+
+    this._reset();
+
+    return result;
   }
 
   /*───────────────────────────
@@ -882,6 +1053,8 @@ class Model {
 
     const total = Number(countResult[0]?.total || 0);
     const lastPage = Math.ceil(total / perPage);
+
+    await this._loadRelations(data, [...this._withs]);
 
     this._reset();
 
@@ -990,6 +1163,8 @@ class Model {
       after: rows
     });
 
+    this._reset();
+
     return res.affectedRows;
   }
 
@@ -1036,16 +1211,12 @@ class Model {
       after: data
     });
 
+    this._reset();
+
     return result;
   }
 
-  /* ---------- BULK UPSERT ---------- */                     
-  /**
-   * upsertMany(rows, updateCols = [])  
-   * - rows        : array of objects
-   * - updateCols  : kolom yang perlu di‑update saat duplicate.  
-   *                 Kosong ⇒ semua kolom kecuali PK.
-   */
+  /* ---------- BULK UPSERT ---------- */   
   async upsertMany(rows = [], updateCols = []) {
     if (!Array.isArray(rows) || rows.length === 0) return 0;
 
@@ -1105,6 +1276,8 @@ class Model {
     await this._logAudit('upsertMany', {
       after: rows
     });
+
+    this._reset();
 
     return res.affectedRows;
   }
@@ -1188,6 +1361,8 @@ class Model {
   }
 
   /* ---------- INCREMENT / DECREMENT ---------- */            // 🔹 NEW
+  
+  /* ---------- INCREMENT / DECREMENT ---------- */
   async increment(column, amount = 1) {
     if (!this._wheres) {
       throw new Error('increment() membutuhkan where()!');
@@ -1197,7 +1372,11 @@ class Model {
       throw new TypeError('Amount harus berupa angka valid');
     }
 
+    const numericAmount = Number(amount);
     const safeColumn = escapeIdentifier(column);
+
+    // Ambil data sebelum perubahan untuk audit
+    const before = await this.clone().get();
 
     const sql = `
       UPDATE ${escapeTableReference(this.table)}
@@ -1205,82 +1384,128 @@ class Model {
       ${this._wheres}
     `;
 
-    const vals = [Number(amount), ...this._values];
+    const vals = [numericAmount, ...this._values];
     const runner = this.conn || getDefaultDb();
 
     const [res] = await runner.query(sql, vals);
+
+    // Bentuk data setelah perubahan
+    const after = before.map(row => ({
+      ...row,
+      [column]: Number(row[column]) + numericAmount
+    }));
+
+    // Catat audit
+    await this._logAudit(
+      numericAmount < 0 ? 'decrement' : 'increment',
+      {
+        record_id: before.length === 1
+          ? before[0].id || null
+          : null,
+        before,
+        after
+      }
+    );
 
     this._reset();
     return res.affectedRows;
   }
 
-  async decrement(column, amount = 1) {                        // 🔹 NEW
-    return this.increment(column, -amount);
+  async decrement(column, amount = 1) {
+    return this.increment(column, -Number(amount));
   }
+
 
   /*───────────────────────────
   │ AUDIT LOGGING – untuk mencatat perubahan data 🔹 NEW
   ───────────────────────────*/
-  enableAudit(table, meta = {}) {
+  /*(table, meta = {}) {
     this._auditTable = table;
     this._auditMeta = meta;
+    return this;
+  }*/
+  enableAudit(table, meta = {}) {
+    this._auditTable = table;
+    this._auditMeta = { ...meta };
     return this;
   }
 
   async _logAudit(
-    action,
-    { record_id = null, before = null, after = null } = {}
-  ) {
-    if (!this._auditTable) return;
-
-    const data = {
-      table_name: escapeTableReference(this.table),
       action,
-      record_id,
-      before_data: before ? JSON.stringify(before) : null,
-      after_data: after ? JSON.stringify(after) : null,
-      user_id: this._auditMeta?.userId || null,
-      created_at: new Date()
-    };
+      { record_id = null, before = null, after = null } = {}
+    ) {
+      if (!this._auditTable) return;
 
-    const cols = Object.keys(data);
-    const safeTable = escapeTableReference(this._auditTable);
-    const safeCols = cols.map(escapeIdentifier);
-    const placeholders = cols.map(() => '?').join(', ');
+      const data = {
+        table_name: this.table,
+        action,
+        record_id,
+        before_data: before ? JSON.stringify(before) : null,
+        after_data: after ? JSON.stringify(after) : null,
+        user_id: this._auditMeta?.userId || null,
+        created_at: new Date()
+      };
 
-    const sql = `
-      INSERT INTO ${safeTable}
-      (${safeCols.join(', ')})
-      VALUES (${placeholders})
-    `;
+      const cols = Object.keys(data);
+      const safeTable = escapeTableReference(this._auditTable);
+      const safeCols = cols.map(escapeIdentifier);
+      const placeholders = cols.map(() => '?').join(', ');
 
-    const runner = this.conn || getDefaultDb();
+      const sql = `
+        INSERT INTO ${safeTable}
+        (${safeCols.join(', ')})
+        VALUES (${placeholders})
+      `;
 
-    try {
-      await runner.query(sql, Object.values(data));
-    } catch (err) {
-      const missingTable =
-        err.code === 'ER_NO_SUCH_TABLE' ||
-        err.errno === 1146;
+      const runner = this.conn || getDefaultDb();
 
-      if (!missingTable) throw err;
+      try {
+        try {
+          await runner.query(sql, Object.values(data));
+        } catch (err) {
+          const missingTable =
+            err.code === 'ER_NO_SUCH_TABLE' ||
+            err.errno === 1146;
 
-      await runner.query(`
-        CREATE TABLE IF NOT EXISTS ${safeTable} (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          table_name VARCHAR(255),
-          action VARCHAR(250),
-          record_id VARCHAR(36),
-          before_data JSON,
-          after_data JSON,
-          user_id CHAR(36),
-          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
+          if (!missingTable) throw err;
 
-      await runner.query(sql, Object.values(data));
+          // Jangan menjalankan DDL di dalam transaksi.
+          if (this._inTransaction) {
+            throw new Error(
+              `Tabel audit ${this._auditTable} harus tersedia sebelum transaksi`
+            );
+          }
+
+          await runner.query(`
+            CREATE TABLE IF NOT EXISTS ${safeTable} (
+              id INT AUTO_INCREMENT PRIMARY KEY,
+              table_name VARCHAR(255),
+              action VARCHAR(250),
+              record_id VARCHAR(36),
+              before_data JSON,
+              after_data JSON,
+              user_id CHAR(36),
+              created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+          `);
+
+          await runner.query(sql, Object.values(data));
+        }
+      } catch (err) {
+        // Dalam transaksi, biarkan error memicu rollback.
+        if (this._inTransaction) throw err;
+
+        // Operasi utama sudah berhasil, tetapi audit gagal.
+        const originalCode = err.code;
+
+        err.originalCode = originalCode;
+        err.code = 'AUDIT_LOG_FAILED_AFTER_COMMIT';
+        err.operationCommitted = true;
+        err.auditAction = action;
+
+        throw err;
+      }
     }
-  }
 
 
   
@@ -1293,8 +1518,6 @@ class Model {
     this._having = '';
     this._orderBy = '';
     this._limit = '';
-    this._auditTable = null;
-    this._auditMeta = {};
     this._values = [];
     this._withs = [];
   }

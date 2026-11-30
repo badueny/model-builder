@@ -23,7 +23,11 @@ async function withTransaction(callback, pool = null) {
     await conn.beginTransaction();
     transactionStarted = true;
 
-    const Model = (table) => makeModel(table, conn);
+    const Model = (table) => {
+      const model = makeModel(table, conn);
+      model._inTransaction = true;
+      return model;
+    };
 
     const result = await callback(conn, Model);
 

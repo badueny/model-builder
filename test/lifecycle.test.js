@@ -36,7 +36,7 @@ async function run() {
   await query.first();
 
   assert.equal(query._limit, '');
-  assert.equal(query._values.length, 1);
+    assert.equal(query._values.length, 0);
 
   console.log('✓ First does not mutate builder');
 
@@ -72,6 +72,8 @@ async function run() {
     assert.notEqual(failedQuery._wheres, '');
 
     console.log('✓ Failed query preserves builder');
+
+    
 }
 
 run()

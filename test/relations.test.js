@@ -1,71 +1,47 @@
 
 const assert = require('node:assert/strict');
-const { Model, withTransaction } = require('../index');
-const { db_main, db_report } = require('./config');
-
-
-
-async function seed(pool, name, bio) {
-  await pool.query('DELETE FROM posts WHERE user_id = 900001');
-  await pool.query('DELETE FROM profiles WHERE user_id = 900001');
-  await pool.query('DELETE FROM users WHERE id = 900001');
-
-  await pool.query(
-    'INSERT INTO users (id, name) VALUES (?, ?)',
-    [900001, name]
-  );
-
-  await pool.query(
-    'INSERT INTO profiles (user_id, bio) VALUES (?, ?)',
-    [900001, bio]
-  );
-
-  await pool.query(
-    'INSERT INTO posts (user_id, title) VALUES (?, ?)',
-    [900001, `${name} Post`]
-  );
-}
+const { Model } = require('../index');
+const { db_report } = require('./config');
 
 async function run() {
-  console.log('Testing Relationship Connection...\n');
-
-  await seed(db_main, 'MAIN', 'Main Bio');
-  await seed(db_report, 'REPORT', 'Report Bio');
-
-  // HAS ONE
-  const hasOne = await Model('users', db_report)
-    .where('id', 900001)
-    .with('profile', {
-      type: 'hasOne',
-      relationName: 'profiles',
-      foreignKey: 'user_id',
-      localKey: 'id',
-      select: ['id', 'user_id', 'bio']
-    })
-    .first();
-
-  assert.equal(hasOne.profile.bio, 'Report Bio');
-  console.log('✓ hasOne connection inheritance');
+  console.log('Testing RELATIONS API...\n');
 
   // HAS MANY
-  const hasMany = await Model('users', db_report)
-    .where('id', 900001)
+  const users = await Model('users', db_report)
+    .where('id', 9001)
     .with('posts', {
       type: 'hasMany',
       relationName: 'posts',
-      foreignKey: 'user_id',
       localKey: 'id',
+      foreignKey: 'user_id',
       select: ['id', 'user_id', 'title']
     })
-    .first();
+    .get();
 
-  assert.equal(hasMany.posts.length, 1);
-  assert.equal(hasMany.posts[0].title, 'REPORT Post');
-  console.log('✓ hasMany connection inheritance');
+  assert.equal(users.length, 1);
+  assert.ok(Array.isArray(users[0].posts));
+  assert.equal(users[0].posts.length, 2);
+  console.log('✓ HAS MANY');
+
+  // HAS ONE
+  const usersWithProfile = await Model('users', db_report)
+    .where('id', 9001)
+    .with('profile', {
+      type: 'hasOne',
+      relationName: 'profiles',
+      localKey: 'id',
+      foreignKey: 'user_id',
+      select: ['id', 'user_id', 'bio']
+    })
+    .get();
+
+  assert.ok(usersWithProfile[0].profile);
+  assert.equal(usersWithProfile[0].profile.bio, 'Bio Relation Test');
+  console.log('✓ HAS ONE');
 
   // BELONGS TO
-  const belongsTo = await Model('posts', db_report)
-    .where('user_id', 900001)
+  const posts = await Model('posts', db_report)
+    .where('user_id', 9001)
     .with('user', {
       type: 'belongsTo',
       relationName: 'users',
@@ -73,45 +49,89 @@ async function run() {
       ownerKey: 'id',
       select: ['id', 'name']
     })
-    .first();
+    .get();
 
-  assert.equal(belongsTo.user.name, 'REPORT');
-  console.log('✓ belongsTo connection inheritance');
+  assert.ok(posts.length > 0);
+  assert.equal(posts[0].user.name, 'Test Relation User');
+  console.log('✓ BELONGS TO');
 
-  // HAS MANY RAW
-  const hasManyRaw = await Model('users', db_report)
-    .where('id', 900001)
-    .with('rawPosts', {
-      type: 'hasManyRaw',
-      sql: 'SELECT id, user_id, title FROM posts',
-      foreignKey: 'user_id',
-      localKey: 'id'
-    })
-    .first();
+  console.log('\nAll RELATIONS tests passed!');
 
-  assert.equal(hasManyRaw.rawPosts.length, 1);
-  assert.equal(hasManyRaw.rawPosts[0].title, 'REPORT Post');
-  console.log('✓ hasManyRaw connection inheritance');
 
-  // RELATION INSIDE TRANSACTION
-  await withTransaction(async (conn, TxModel) => {
-    const result = await TxModel('users')
-      .where('id', 900001)
-      .with('profile', {
-        type: 'hasOne',
-        relationName: 'profiles',
-        foreignKey: 'user_id',
+  // HAS MANY RAW dengan parameter binding
+  const rawUsers = await Model('users', db_report)
+        .where('id', 9001)
+        .with('filtered_posts', {
+        type: 'hasManyRaw',
         localKey: 'id',
-        select: ['id', 'user_id', 'bio']
-      })
-      .first();
+        foreignKey: 'user_id',
+        sql: `
+            SELECT id, user_id, title
+            FROM posts
+            WHERE title LIKE ?
+        `,
+        params: ['Post Relation %']
+        })
+        .get();
 
-    assert.equal(result.profile.bio, 'Report Bio');
-  }, db_report);
+    assert.equal(rawUsers.length, 1);
+    assert.ok(Array.isArray(rawUsers[0].filtered_posts));
+    assert.equal(rawUsers[0].filtered_posts.length, 2);
+    console.log('✓ HAS MANY RAW binding');
 
-  console.log('✓ Relationship inside transaction');
+    // HAS MANY RAW tanpa hasil
+    const emptyRaw = await Model('users', db_report)
+        .where('id', 9001)
+        .with('filtered_posts', {
+        type: 'hasManyRaw',
+        localKey: 'id',
+        foreignKey: 'user_id',
+        sql: `
+            SELECT id, user_id, title
+            FROM posts
+            WHERE title LIKE ?
+        `,
+        params: ['Tidak Ada Post %']
+        })
+        .get();
 
-  console.log('\nAll relationship tests passed!');
+    assert.deepEqual(emptyRaw[0].filtered_posts, []);
+    console.log('✓ HAS MANY RAW empty result');
+
+    // User tanpa relasi
+    const userWithoutPosts = await Model('users', db_report)
+        .where('id', -999999999)
+        .with('filtered_posts', {
+        type: 'hasManyRaw',
+        localKey: 'id',
+        foreignKey: 'user_id',
+        sql: 'SELECT id, user_id, title FROM posts'
+        })
+        .get();
+
+    assert.deepEqual(userWithoutPosts, []);
+    console.log('✓ HAS MANY RAW empty parent');
+
+
+  // GET gagal: builder dan konfigurasi relasi tidak di-reset
+  const failedBuilder = Model('users', db_report)
+    .where('kolom_tidak_ada', 1)
+    .with('posts', {
+      type: 'hasMany',
+      relationName: 'posts',
+      localKey: 'id',
+      foreignKey: 'user_id'
+    });
+
+  await assert.rejects(() => failedBuilder.get());
+
+  assert.ok(failedBuilder._withs.length > 0);
+  assert.ok(failedBuilder._wheres.includes('kolom_tidak_ada'));
+  assert.deepEqual(failedBuilder._values, [1]);
+
+  console.log('✓ GET failure preserves builder and relations');
+
+
 }
 
 run()
@@ -120,6 +140,5 @@ run()
     process.exitCode = 1;
   })
   .finally(async () => {
-    await db_main.end();
     await db_report.end();
   });

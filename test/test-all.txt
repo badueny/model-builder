@@ -1,0 +1,8 @@
+Get-ChildItem .\test\*.test.js | ForEach-Object {
+>>     Write-Host "`n===== $($_.Name) =====" -ForegroundColor Cyan
+>>     node $_.FullName
+>>     if ($LASTEXITCODE -ne 0) {
+>>         Write-Host "FAILED: $($_.Name)" -ForegroundColor Red
+>>         break
+>>     }
+>> }

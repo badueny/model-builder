@@ -38,6 +38,15 @@ async function run() {
   await setup();
 
   try {
+    const meta = { userId: '123' };
+
+    const builder = Model('users').enableAudit('audit_logs', meta);
+
+    meta.userId = '999';
+
+    assert.equal(builder._auditMeta.userId, '123');
+    console.log('Meta Audit Log');
+
     // 1. Custom audit table + auto create
     await Model('test_users', db_main)
       .enableAudit(auditTable, { userId: 'tester-001' })

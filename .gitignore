@@ -4,3 +4,4 @@ node_modules
 config/db.js
 config/Model copy.js
 config/withTransaction_v1.js
+/config

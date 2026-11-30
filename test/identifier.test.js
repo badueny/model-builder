@@ -7,15 +7,15 @@ async function run() {
 
   // Normal identifier
   assert.equal(
-    Model('users', db_report).select('name')._select,
+    Model('users', db_report).select(['name'])._select,
     '`name`'
   );
 
   console.log('✓ Simple identifier');
 
   // Qualified identifier
-  assert.equal(
-    Model('users', db_report).select('users.name')._select,
+ assert.equal(
+    Model('users', db_report).select(['users.name'])._select,
     '`users`.`name`'
   );
 
@@ -38,22 +38,30 @@ async function run() {
 
   console.log('✓ Column alias');
 
-  // SQL expression
+  // SQL expression - V1 compatibility
   assert.equal(
     Model('users', db_report)
-        .select('COUNT(*) AS total')._select,
-    'COUNT(*) AS `total`'
-    );
+      .select('COUNT(*) AS total')._select,
+    'COUNT(*) AS total'
+  );
 
   console.log('✓ SQL expression compatibility');
 
   // Invalid identifier
-  assert.throws(
-    () => Model('users', db_report).select('name; DROP TABLE users')
+  // String tetap kompatibel dengan V1
+  assert.equal(
+    Model('users', db_report)
+      .select('name; DROP TABLE users')._select,
+    'name; DROP TABLE users'
   );
 
-  assert.throws(
-    () => Model('users', db_report).select({
+  // Array/object harus memvalidasi identifier
+  assert.throws(() =>
+    Model('users', db_report).select(['name; DROP TABLE users'])
+  );
+
+  assert.throws(() =>
+    Model('users', db_report).select({
       name: 'name; DROP TABLE users'
     })
   );
