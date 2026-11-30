@@ -1,27 +1,48 @@
-const db = require('../../../../config/db'); //← Sesuaikan dengan lokasi konfig awal db
+
+function getDefaultDb() {
+  return require('../../../../config/db');
+}
+
 const makeModel = require('./Model');
 
-async function withTransaction(callback) {
-  const conn = await db.getConnection();
-  console.log('🔌 [TX] Connection opened');
+async function withTransaction(callback, pool = null) {
+  if (typeof callback !== 'function') {
+    throw new TypeError('Callback harus berupa function');
+  }
+
+  const database = pool || getDefaultDb();
+
+  if (typeof database.getConnection !== 'function') {
+    throw new TypeError('Database pool tidak valid');
+  }
+
+  const conn = await database.getConnection();
+  let transactionStarted = false;
 
   try {
     await conn.beginTransaction();
-    console.log('🔐 [TX] Transaction started');
+    transactionStarted = true;
 
     const Model = (table) => makeModel(table, conn);
+
     const result = await callback(conn, Model);
 
     await conn.commit();
-    console.log('✅ [TX] Committed');
+    transactionStarted = false;
+
     return result;
   } catch (err) {
-    await conn.rollback();
-    console.error('❌ [TX] Rolled back:', err.message);
+    if (transactionStarted) {
+      try {
+        await conn.rollback();
+      } catch (rollbackError) {
+        err.rollbackError = rollbackError;
+      }
+    }
+
     throw err;
   } finally {
     conn.release();
-    console.log('🔚 [TX] Connection released');
   }
 }
 

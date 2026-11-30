@@ -1,3 +1,6 @@
 node_modules
 .env
 .DS_Store
+config/db.js
+config/Model copy.js
+config/withTransaction_v1.js

@@ -12,7 +12,16 @@
   "author": "Awenk",
   "license": "MIT",
   "scripts": {
-    "test": "node test/model.test.js"
+    "test": "node test/connection.test.js",
+    "test:relations": "node test/relations.test.js",
+    "test:lifecycle": "node test/lifecycle.test.js",
+    "test:upsert": "node test/upsert.test.js",
+    "test:paginate": "node test/paginate.test.js",
+    "test:helpers": "node test/helpers.test.js",
+    "test:identifier": "node test/identifier.test.js",
+    "test:all": "node test/connection.test.js && node test/relations.test.js && node test/lifecycle.test.js && node test/upsert.test.js && node test/paginate.test.js && node test/helpers.test.js && node test/identifier.test.js && node test/write-identifier.test.js",
+    "test:audit": "node test/audit.test.js",
+    "test:compatibility": "node test/compatibility.test.js"
   },
   "peerDependencies": {
     "mysql2": ">=3"

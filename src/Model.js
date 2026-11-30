@@ -1,4 +1,151 @@
-const db = require('../../../../config/db'); //← Sesuaikan dengan lokasi konfig awal db
+function getDefaultDb() {
+  return require('../../../../config/db'); //← Sesuaikan dengan lokasi konfig awal db
+} 
+
+function groupBy(rows, key) {
+  const grouped = new Map();
+
+  for (const row of rows) {
+    const value = row[key];
+
+    if (!grouped.has(value)) {
+      grouped.set(value, []);
+    }
+
+    grouped.get(value).push(row);
+  }
+
+  return grouped;
+}
+
+function escapeIdentifier(identifier) {
+  if (typeof identifier !== 'string' || !identifier.trim()) {
+    throw new TypeError('SQL identifier harus berupa string');
+  }
+
+  const parts = identifier.trim().split('.');
+
+  return parts.map(part => {
+    if (part === '*') return '*';
+
+    if (!/^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(part)) {
+      throw new Error(`Invalid SQL identifier: ${identifier}`);
+    }
+
+    return `\`${part}\``;
+  }).join('.');
+}
+
+function escapeTableReference(value) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new TypeError('Nama tabel tidak valid');
+  }
+
+  const match = value.trim().match(
+    /^([a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*)(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_$]*))?$/i
+  );
+
+  if (!match) {
+    throw new Error(`Invalid table reference: ${value}`);
+  }
+
+  const table = escapeIdentifier(match[1]);
+
+  return match[2]
+    ? `${table} AS ${escapeIdentifier(match[2])}`
+    : table;
+}
+
+function escapeJoinCondition(condition) {
+  if (typeof condition !== 'string' || !condition.trim()) {
+    throw new TypeError('JOIN condition tidak valid');
+  }
+
+  const parts = condition.trim().split(/\s+(AND|OR)\s+/i);
+
+  return parts.map((part, index) => {
+    if (index % 2 === 1) {
+      return part.toUpperCase();
+    }
+
+    const match = part.trim().match(
+      /^([a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*)\s*(=|<>|!=|<=|>=|<|>)\s*([a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*)$/
+    );
+
+    if (!match) {
+      throw new Error(`Invalid JOIN condition: ${part}`);
+    }
+
+    return `${escapeIdentifier(match[1])} ${match[2]} ${escapeIdentifier(match[3])}`;
+  }).join(' ');
+}
+
+function normalizeWhereOperator(operator) {
+  if (typeof operator !== 'string') {
+    throw new TypeError('Operator SQL harus berupa string');
+  }
+
+  const op = operator.trim().toUpperCase();
+
+  const allowed = [
+    '=', '!=', '<>', '>', '>=', '<', '<=',
+    'LIKE', 'NOT LIKE'
+  ];
+
+  if (!allowed.includes(op)) {
+    throw new Error(`Invalid WHERE operator: ${operator}`);
+  }
+
+  return op;
+}
+
+function escapeHavingExpression(expression) {
+  const match = expression.match(
+    /^((?:(?:COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(?:\*|[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*)\s*\))|(?:[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*))\s*(=|!=|<>|>=|<=|>|<|LIKE|NOT LIKE)\s*\?$/i
+  );
+
+  if (!match) {
+    throw new Error(`Invalid HAVING condition: ${expression}`);
+  }
+
+  let column = match[1].trim();
+  const operator = normalizeWhereOperator(match[2]);
+
+  const aggregate = column.match(
+    /^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)*)\s*\)$/i
+  );
+
+  if (aggregate) {
+    const arg = aggregate[2] === '*'
+      ? '*'
+      : escapeIdentifier(aggregate[2]);
+
+    column = `${aggregate[1].toUpperCase()}(${arg})`;
+  } else {
+    column = escapeIdentifier(column);
+  }
+
+  return `${column} ${operator} ?`;
+}
+
+function aggregateQuery(builder, fn, column = '*', alias = 'total') {
+  const safeColumn = column === '*'
+    ? '*'
+    : escapeIdentifier(column);
+
+  const safeAlias = escapeIdentifier(alias);
+
+  const query = builder.clone();
+  query._select = `${fn}(${safeColumn}) AS ${safeAlias}`;
+
+  const runner = query.conn || getDefaultDb();
+
+  return runner.query(query._buildSQL(), query._values)
+    .then(([rows]) => {
+      builder._reset();
+      return rows[0]?.[alias] ?? 0;
+    });
+}
 
 class Model {
   constructor(table, conn = null) {
@@ -20,92 +167,163 @@ class Model {
   /*───────BASIC SELECT──────*/
   //update select;
   select(columns = '*') {
-  if (typeof columns === 'string') {
-    this._select = columns;
-  } else if (Array.isArray(columns)) {
-    this._select = columns.map(col => this._wrapIfNeeded(col)).join(', ');
-  } else if (typeof columns === 'object' && columns !== null) {
-    this._select = Object.entries(columns)
-      .map(([col, alias]) => `${this._wrapIfNeeded(col)} AS \`${alias}\``)
-      .join(', ');
-  } else {
-    this._select = '*';
-  }
-  return this;
-}
+    if (typeof columns === 'string') {
+      this._select = this._wrapIfNeeded(columns);
+    } else if (Array.isArray(columns)) {
+      this._select = columns
+        .map(col => this._wrapIfNeeded(col))
+        .join(', ');
+    } else if (typeof columns === 'object' && columns !== null) {
+      this._select = Object.entries(columns)
+        .map(([col, alias]) => {
+          const expression = col.trim();
 
-  _wrapIfNeeded(col) {
-    // Jika ada fungsi SQL atau operator
-    if (/[\s()+\-*/%]/.test(col) || /\(.+\)/.test(col)) return col;
+          // Kompatibilitas v1: izinkan subquery SQL dalam tanda kurung
+          const isRawExpression =
+            expression.startsWith('(') &&
+            expression.endsWith(')');
 
-    // Jika format alias.column → jangan bungkus
-    if (/^[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$/.test(col)) return col;
+          const safeExpression = isRawExpression
+            ? expression
+            : this._wrapIfNeeded(expression);
 
-    // Kolom biasa → bungkus
-    return `\`${col}\``;
-  }
-
-  /*───────── JOIN ─────────*/
-  join(table, on)      { this._joins += ` INNER JOIN ${table} ON ${on}`; return this; }
-  leftJoin(table, on)  { this._joins += ` LEFT JOIN ${table}  ON ${on}`; return this; }
-
-
-  /*─────── WHERE ─────────*/  
-  where(column, value) {
-    if (typeof column === 'object' && !Array.isArray(column)) {
-      for (const [key, val] of Object.entries(column)) {
-        this.where(key, val); // panggil rekursif
-      }
-      return this;
+          return `${safeExpression} AS ${escapeIdentifier(alias)}`;
+        })
+        .join(', ');
+    } else {
+      this._select = '*';
     }
-  
-    this._wheres += this._wheres ? ` AND ${column} = ?` : `WHERE ${column} = ?`;
-    this._values.push(value);
+
     return this;
   }
 
+  _wrapIfNeeded(col) {
+    if (typeof col !== 'string' || !col.trim()) {
+      throw new TypeError('Nama kolom harus berupa string');
+    }
+
+    const value = col.trim();
+
+    // Izinkan fungsi agregat yang didukung
+    const aggregate = value.match(
+      /^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-zA-Z_][a-zA-Z0-9_$]*(?:\.[a-zA-Z_][a-zA-Z0-9_$]*)?)\s*\)(?:\s+AS\s+([a-zA-Z_][a-zA-Z0-9_$]*))?$/i
+    );
+
+    if (aggregate) {
+      const fn = aggregate[1].toUpperCase();
+      const column = aggregate[2] === '*'
+        ? '*'
+        : escapeIdentifier(aggregate[2]);
+
+      const alias = aggregate[3]
+        ? ` AS ${escapeIdentifier(aggregate[3])}`
+        : '';
+
+      return `${fn}(${column})${alias}`;
+    }
+
+    // Selain ekspresi agregat, wajib identifier valid
+    return escapeIdentifier(value);
+  }
+
+  /*───────── JOIN ─────────*/
+  join(table, on) {
+    this._joins += ` INNER JOIN ${escapeTableReference(table)} ON ${escapeJoinCondition(on)}`;
+    return this;
+  }
+
+  leftJoin(table, on) {
+    this._joins += ` LEFT JOIN ${escapeTableReference(table)} ON ${escapeJoinCondition(on)}`;
+    return this;
+  }
+
+  /*───────── WHERE ─────────*/
+
+  where(column, value) {
+    if (typeof column === 'object' && column !== null && !Array.isArray(column)) {
+      for (const [key, val] of Object.entries(column)) {
+        this.where(key, val);
+      }
+      return this;
+    }
+
+    const col = escapeIdentifier(column);
+
+    this._wheres += this._wheres
+      ? ` AND ${col} = ?`
+      : `WHERE ${col} = ?`;
+
+    this._values.push(value);
+    return this;
+  }
 
   whereWithOperator(column, operator, value) {
     if (arguments.length === 2) {
       value = operator;
       operator = '=';
     }
-    this._wheres += this._wheres ? ` AND ${column} ${operator} ?` : `WHERE ${column} ${operator} ?`;
+
+    const col = escapeIdentifier(column);
+    const op = normalizeWhereOperator(operator);
+
+    this._wheres += this._wheres
+      ? ` AND ${col} ${op} ?`
+      : `WHERE ${col} ${op} ?`;
+
     this._values.push(value);
     return this;
   }
 
-  //.whereOp('age', '>=', 18)
   whereOp(column, operator, value) {
     return this.whereWithOperator(column, operator, value);
   }
 
-  whereNot(col, val) {
-    return this.whereOp(col, '!=', val);
-  }; 
+  whereNot(column, value) {
+    return this.whereOp(column, '!=', value);
+  }
 
   whereMultiOp(conditions = []) {
     for (const cond of conditions) {
       const { column, operator = '=', value } = cond;
+      const col = escapeIdentifier(column);
+      const op = String(operator).trim().toUpperCase();
 
-      if (operator.toUpperCase() === 'IN' && Array.isArray(value)) {
+      if (op === 'IN' || op === 'NOT IN') {
+        if (!Array.isArray(value)) {
+          throw new TypeError(`${op} membutuhkan array`);
+        }
+
+        if (!value.length) continue;
+
         const placeholders = value.map(() => '?').join(', ');
+
         this._wheres += this._wheres
-          ? ` AND ${column} IN (${placeholders})`
-          : `WHERE ${column} IN (${placeholders})`;
+          ? ` AND ${col} ${op} (${placeholders})`
+          : `WHERE ${col} ${op} (${placeholders})`;
+
         this._values.push(...value);
-      } else {
-        this._wheres += this._wheres
-          ? ` AND ${column} ${operator} ?`
-          : `WHERE ${column} ${operator} ?`;
-        this._values.push(value);
+        continue;
       }
+
+      const validOp = normalizeWhereOperator(op);
+
+      this._wheres += this._wheres
+        ? ` AND ${col} ${validOp} ?`
+        : `WHERE ${col} ${validOp} ?`;
+
+      this._values.push(value);
     }
+
     return this;
   }
 
   orWhere(column, value) {
-    this._wheres += this._wheres ? ` OR ${column} = ?` : `WHERE ${column} = ?`;
+    const col = escapeIdentifier(column);
+
+    this._wheres += this._wheres
+      ? ` OR ${col} = ?`
+      : `WHERE ${col} = ?`;
+
     this._values.push(value);
     return this;
   }
@@ -115,7 +333,14 @@ class Model {
       value = operator;
       operator = '=';
     }
-    this._wheres += this._wheres ? ` OR ${column} ${operator} ?` : `WHERE ${column} ${operator} ?`;
+
+    const col = escapeIdentifier(column);
+    const op = normalizeWhereOperator(operator);
+
+    this._wheres += this._wheres
+      ? ` OR ${col} ${op} ?`
+      : `WHERE ${col} ${op} ?`;
+
     this._values.push(value);
     return this;
   }
@@ -123,51 +348,91 @@ class Model {
   orWhereOp(column, operator, value) {
     return this.orWhereWithOperator(column, operator, value);
   }
-  
+
   orWhereMultiOp(conditions = []) {
     if (!conditions.length) return this;
 
     const parts = [];
+
     for (const { column, operator = '=', value } of conditions) {
-      parts.push(`${column} ${operator} ?`);
+      const col = escapeIdentifier(column);
+      const op = normalizeWhereOperator(operator);
+
+      parts.push(`${col} ${op} ?`);
       this._values.push(value);
     }
 
     const clause = parts.join(' OR ');
-    if (this._wheres) {
-      this._wheres += ` AND (${clause})`;
-    } else {
-      this._wheres = `WHERE (${clause})`;
-    }
+
+    this._wheres += this._wheres
+      ? ` AND (${clause})`
+      : `WHERE (${clause})`;
 
     return this;
   }
 
-
   whereIn(column, values = []) {
     if (!Array.isArray(values) || values.length === 0) return this;
+
+    const col = escapeIdentifier(column);
     const placeholders = values.map(() => '?').join(', ');
-    this._wheres += this._wheres ? ` AND ${column} IN (${placeholders})` : `WHERE ${column} IN (${placeholders})`;
+
+    this._wheres += this._wheres
+      ? ` AND ${col} IN (${placeholders})`
+      : `WHERE ${col} IN (${placeholders})`;
+
     this._values.push(...values);
     return this;
   }
 
   whereNotIn(column, values = []) {
     if (!Array.isArray(values) || values.length === 0) return this;
+
+    const col = escapeIdentifier(column);
     const placeholders = values.map(() => '?').join(', ');
-    this._wheres += this._wheres ? ` AND ${column} NOT IN (${placeholders})` : `WHERE ${column} NOT IN (${placeholders})`;
+
+    this._wheres += this._wheres
+      ? ` AND ${col} NOT IN (${placeholders})`
+      : `WHERE ${col} NOT IN (${placeholders})`;
+
     this._values.push(...values);
     return this;
   }
 
   whereLikeAny(columns, search) {
     if (!Array.isArray(columns) || !search) return this;
-    const likeClauses = columns.map(col => `${col} LIKE ?`).join(' OR ');
+
+    const likeClauses = columns.map(
+      col => `${escapeIdentifier(col)} LIKE ?`
+    );
+
     const likeValues = columns.map(() => `%${search}%`);
+
     this._wheres += this._wheres
-      ? ` AND (${likeClauses})`
-      : `WHERE (${likeClauses})`;
+      ? ` AND (${likeClauses.join(' OR ')})`
+      : `WHERE (${likeClauses.join(' OR ')})`;
+
     this._values.push(...likeValues);
+    return this;
+  }
+
+  whereNull(column) {
+    const col = escapeIdentifier(column);
+
+    this._wheres += this._wheres
+      ? ` AND ${col} IS NULL`
+      : `WHERE ${col} IS NULL`;
+
+    return this;
+  }
+
+  whereNotNull(column) {
+    const col = escapeIdentifier(column);
+
+    this._wheres += this._wheres
+      ? ` AND ${col} IS NOT NULL`
+      : `WHERE ${col} IS NOT NULL`;
+
     return this;
   }
 
@@ -199,48 +464,88 @@ class Model {
   │ GROUP / HAVING / ORDER / LIMIT
   ───────────────────────────*/
   groupBy(cols) {
-    this._groupBy = ` GROUP BY ${Array.isArray(cols) ? cols.join(', ') : cols}`;
-    return this;
-  }
-  having(cond, val) { this._having = ` HAVING ${cond}`; if (val!==undefined) this._values.push(val); return this; }
-  orderBy(col, dir='ASC') { this._orderBy = ` ORDER BY ${col} ${dir.toUpperCase()}`; return this; }
-  orderByMulti(orderArray = [], columnsArray = []) {
-    const orders = [];
-  
-    // Mode: DataTables (order[], columns[])
-    if (Array.isArray(orderArray) && orderArray[0]?.column !== undefined) {
-      for (const ord of orderArray) {
-        const colIndex = ord.column;
-        const dir = (ord.dir || 'asc').toUpperCase();
-        const colName = columnsArray?.[colIndex]?.data;
-  
-        if (colName && typeof colName === 'string') {
-          const safeCol = colName.replace(/[^a-zA-Z0-9_.]/g, '');
-          orders.push(`${safeCol} ${dir}`);
-        }
-      }
-    }
-  
-    // Mode: Manual arrays (['asc','desc'], ['name','email'])
-    else if (Array.isArray(orderArray) && Array.isArray(columnsArray)) {
-      for (let i = 0; i < columnsArray.length; i++) {
-        const col = columnsArray[i];
-        const dir = (orderArray[i] || 'asc').toUpperCase();
-        if (col && typeof col === 'string') {
-          const safeCol = col.replace(/[^a-zA-Z0-9_.]/g, '');
-          orders.push(`${safeCol} ${dir}`);
-        }
-      }
-    }
-  
-    if (orders.length) {
-      this._orderBy = ' ORDER BY ' + orders.join(', ');
-    }
-  
+    if (!Array.isArray(cols)) cols = [cols];
+
+    if (!cols.length) return this;
+
+    const safeCols = cols.map(col => escapeIdentifier(col));
+
+    this._groupBy = ` GROUP BY ${safeCols.join(', ')}`;
+
     return this;
   }
 
-  limit(n) { this._limit = ` LIMIT ${parseInt(n)}`; return this; }
+  having(cond, val) {
+    this._having = ` HAVING ${escapeHavingExpression(cond)}`;
+    this._values.push(val);
+    return this;
+  }
+
+  orderBy(col, dir = 'ASC') {
+    const safeCol = escapeIdentifier(col);
+    const direction = String(dir).toUpperCase();
+
+    if (!['ASC', 'DESC'].includes(direction)) {
+      throw new Error(`Invalid ORDER direction: ${dir}`);
+    }
+
+    this._orderBy = ` ORDER BY ${safeCol} ${direction}`;
+
+    return this;
+  }
+
+  orderByMulti(orderArray = [], columnsArray = []) {
+    const orders = [];
+
+    const addOrder = (column, direction) => {
+      if (!column || typeof column !== 'string') return;
+
+      const safeCol = escapeIdentifier(column);
+      const dir = String(direction || 'ASC').toUpperCase();
+
+      if (!['ASC', 'DESC'].includes(dir)) {
+        throw new Error(`Invalid ORDER direction: ${direction}`);
+      }
+
+      orders.push(`${safeCol} ${dir}`);
+    };
+
+    // DataTables mode
+    if (Array.isArray(orderArray) && orderArray[0]?.column !== undefined) {
+      for (const ord of orderArray) {
+        const colIndex = Number(ord.column);
+        const colName = columnsArray?.[colIndex]?.data;
+
+        if (colName && typeof colName === 'string') {
+          addOrder(colName, ord.dir);
+        }
+      }
+    }
+
+    // Manual mode
+    else if (Array.isArray(orderArray) && Array.isArray(columnsArray)) {
+      for (let i = 0; i < columnsArray.length; i++) {
+        addOrder(columnsArray[i], orderArray[i]);
+      }
+    }
+
+    if (orders.length) {
+      this._orderBy = ` ORDER BY ${orders.join(', ')}`;
+    }
+
+    return this;
+  }
+
+  limit(n) {
+    const value = Number(n);
+
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new TypeError('Limit harus berupa integer minimal 0');
+    }
+
+    this._limit = ` LIMIT ${value}`;
+    return this;
+  }
 
   /*──────────── preped Param ──────────
   │ prependParam(value) – menambahkan nilai ke awal array _values
@@ -268,24 +573,58 @@ class Model {
   │  – duplikasi state builder (berguna untuk count(), exists(), dsb.)
   ───────────────────────────*/
   clone() {
-    const dup            = new Model(this.table, this.conn);
-    dup._select          = this._select;
-    dup._joins           = this._joins;
-    dup._wheres          = this._wheres;
-    dup._groupBy         = this._groupBy;
-    dup._having          = this._having;
-    dup._orderBy         = this._orderBy;
-    dup._limit           = this._limit;
-    dup._values          = [...this._values];
-    return dup;
-  }
+  const dup = new Model(this.table, this.conn);
+
+  dup._select = Array.isArray(this._select)
+    ? [...this._select]
+    : this._select;
+
+  dup._joins = Array.isArray(this._joins)
+    ? [...this._joins]
+    : this._joins;
+
+  dup._wheres = Array.isArray(this._wheres)
+    ? [...this._wheres]
+    : this._wheres;
+
+  dup._groupBy = Array.isArray(this._groupBy)
+    ? [...this._groupBy]
+    : this._groupBy;
+
+  dup._having = Array.isArray(this._having)
+    ? [...this._having]
+    : this._having;
+
+  dup._orderBy = Array.isArray(this._orderBy)
+    ? [...this._orderBy]
+    : this._orderBy;
+
+  dup._limit = this._limit;
+  dup._values = [...this._values];
+
+  dup._withs = this._withs.map(rel => ({
+    ...rel,
+    ...(Array.isArray(rel.select) && {
+      select: [...rel.select]
+    }),
+    ...(rel.alias && {
+      alias: { ...rel.alias }
+    })
+  }));
+
+  dup._auditTable = this._auditTable;
+  dup._auditMeta = { ...this._auditMeta };
+
+  return dup;
+}
 
   /*───────────────────────────
   │ BUILD & DEBUG
   ───────────────────────────*/
   _buildSQL() {
-    return `SELECT ${this._select} FROM ${this.table}${this._joins}${this._wheres ? ' ' + this._wheres : ''}${this._groupBy}${this._having}${this._orderBy}${this._limit}`;
-  }
+    return `SELECT ${this._select} FROM ${escapeTableReference(this.table)}${this._joins}${this._wheres ? ' ' + this._wheres : ''}${this._groupBy}${this._having}${this._orderBy}${this._limit}`;
+  } 
+
   debug() { console.log(this._buildSQL()); console.log(this._values); return this; }
 
   /*───────────────────────────
@@ -300,19 +639,25 @@ class Model {
   /*───────────────────────────
   │ GETTERS
   ───────────────────────────*/
-  async get()   { 
-    const [r]=await (this.conn||db).query(this._buildSQL(),this._values); 
+  async get() { 
+    const relations = [...this._withs];
+
+    const [r]=await (this.conn || getDefaultDb()).query(this._buildSQL(),this._values); 
+
     this._reset(); 
 
     // --- Handle relasi hasMany : inject array---
-    if (this._withs?.length && r.length) {
-      for (const rel of this._withs) {
+    if (relations.length && r.length) {
+      for (const rel of relations) {
         if (rel.type === 'hasMany') {
           const localValues = [...new Set(r.map(r => r[rel.localKey]))];
           if (localValues.length === 0) continue;
   
           // Build query child
-          let childQuery = new Model(rel.relationName).whereIn(rel.foreignKey, localValues);
+          let childQuery = new Model(
+              rel.relationName,
+              this.conn
+            ).whereIn(rel.foreignKey, localValues);
           if (rel.select) childQuery = childQuery.select(rel.select);
           const children = await childQuery.get();
 
@@ -327,22 +672,25 @@ class Model {
             }
           }
   
+          // Kelompokkan children berdasarkan foreign key
+          const groupedChildren = groupBy(children, rel.foreignKey);
+
           // Inject hasil relasi ke tiap row
           for (const row of r) {
-            row[rel.name] = children.filter(c => c[rel.foreignKey] === row[rel.localKey]);
+            row[rel.name] = groupedChildren.get(row[rel.localKey]) || [];
           }
         }
       }
     }
 
     // ---- Handle Relasi Belongsto : inject 1 objek ---
-    for (const rel of this._withs) {
+    for (const rel of relations) {
       if (rel.type === 'belongsTo') {
         const foreignValues = [...new Set(r.map(r => r[rel.foreignKey]))];
         if (foreignValues.length === 0) continue;
     
         // Ambil data parent
-        let parentQuery = new Model(rel.relationName).whereIn(rel.ownerKey, foreignValues);
+        let parentQuery = new Model(rel.relationName, this.conn).whereIn(rel.ownerKey, foreignValues);
         if (rel.select) parentQuery = parentQuery.select(rel.select);
         const parents = await parentQuery.get();
 
@@ -358,14 +706,18 @@ class Model {
         }
     
         // Inject hasil parent ke tiap baris
+        const parentMap = new Map(
+          parents.map(parent => [parent[rel.ownerKey], parent])
+        );
+
         for (const row of r) {
-          row[rel.name] = parents.find(p => p[rel.ownerKey] === row[rel.foreignKey]) || null;
+          row[rel.name] = parentMap.get(row[rel.foreignKey]) || null;
         }
       }
     }
 
     // --- Handle relasi hasManyRaw : inject array hasil dari subquery manual ---
-    for (const rel of this._withs) {
+    for (const rel of relations) {
       if (rel.type === 'hasManyRaw') {
         const localValues = [...new Set(r.map(row => row[rel.localKey]))];
         if (localValues.length === 0) continue;
@@ -373,24 +725,25 @@ class Model {
         const inClause = localValues.map(() => '?').join(',');
         const query = `
           SELECT * FROM (${rel.sql}) AS sub
-          WHERE ${rel.foreignKey} IN (${inClause})
+          WHERE ${escapeIdentifier(rel.foreignKey)} IN (${inClause})
         `;
-        const [children] = await (this.conn || db).query(query, localValues);
+        const [children] = await (this.conn || getDefaultDb()).query(query, localValues);
     
         // Inject relasi ke masing-masing row
+        const groupedChildren = groupBy(children, rel.foreignKey);
         for (const row of r) {
-          row[rel.name] = children.filter(c => c[rel[foreignKey]] === row[rel.localKey]);
+          row[rel.name] = groupedChildren.get(row[rel.localKey]) || [];
         }
       }
     }
 
     // --- Handle relasi hasOne : inject 1 objek anak ---
-    for (const rel of this._withs) {
+    for (const rel of relations) {
       if (rel.type === 'hasOne') {
         const localValues = [...new Set(r.map(row => row[rel.localKey]))];
         if (localValues.length === 0) continue;
     
-        let childQuery = new Model(rel.relationName).whereIn(rel.foreignKey, localValues);
+        let childQuery = new Model(rel.relationName, this.conn).whereIn(rel.foreignKey, localValues);
         if (rel.select) childQuery = childQuery.select(rel.select);
         const children = await childQuery.get();
 
@@ -405,8 +758,12 @@ class Model {
           }
         }
     
+        const childMap = new Map(
+          children.map(child => [child[rel.foreignKey], child])
+        );
+
         for (const row of r) {
-          row[rel.name] = children.find(c => c[rel.foreignKey] === row[rel.localKey]) || null;
+          row[rel.name] = childMap.get(row[rel.localKey]) || null;
         }
       }
     }
@@ -414,9 +771,12 @@ class Model {
     return r; 
   }
   
-  async first() { 
-    this.limit(1); 
-    const r = await this.get(); 
+  async first() {
+    const query = this.clone();
+    query.limit(1);
+
+    const r = await query.get();
+
     return Array.isArray(r) && r.length ? r[0] : null;
   }
 
@@ -432,94 +792,130 @@ class Model {
 
   ------------------*/
  
-
-  /*───────────────────────────
-  │ COUNT / SUM / AVG  
-  ───────────────────────────*/
-  async min(col){
-    this._select=`MIN(${col}) AS min`; const [r]=await (this.conn||db).query(this._buildSQL(),this._values); this._reset(); return r[0]?.min||null; } // 🔹 NEW
-  async max(col){
-    this._select=`MAX(${col}) AS max`; const [r]=await (this.conn||db).query(this._buildSQL(),this._values); this._reset(); return r[0]?.max||null; } // 🔹 NEW
-
   /*───────────────────────────
   │ EXISTS – boolean cepat 🔹 NEW
   ───────────────────────────*/
   async exists() {
-    const clone = this.clone().select('1').limit(1);
-    const [r]   = await (clone.conn||db).query(clone._buildSQL(), clone._values);
-    return r.length > 0;
+    const query = this.clone();
+
+    // SELECT 1 adalah ekspresi SQL, bukan identifier
+    query._select = '1';
+    query.limit(1);
+
+    const runner = query.conn || getDefaultDb();
+
+    const [rows] = await runner.query(
+      query._buildSQL(),
+      query._values
+    );
+
+    return rows.length > 0;
   }
 
   /*───────────────────────────
-  │ PLUCK – ambil satu kolom semua baris 🔹 NEW
-  ───────────────────────────*/
+    │ PLUCK – ambil satu kolom semua baris
+    ───────────────────────────*/
   async pluck(column) {
-    const rows = await this.select(column).get();
-    return rows.map(r => r[column]);
+    const query = this.clone().select(column);
+    const rows = await query.get();
+
+    return rows.map(row => row[column]);
   }
 
   /*───────────────────────────
   │ PAGINATE 
   ───────────────────────────*/
-   async paginate(page = 1, perPage = 10) {
+  async paginate(page = 1, perPage = 10) {
+    page = Number(page);
+    perPage = Number(perPage);
+
+    if (!Number.isInteger(page) || page < 1) {
+      throw new TypeError('Page harus berupa integer minimal 1');
+    }
+
+    if (!Number.isInteger(perPage) || perPage < 1) {
+      throw new TypeError('PerPage harus berupa integer minimal 1');
+    }
+
     const offset = (page - 1) * perPage;
-    const sql = `SELECT ${this._select} FROM ${this.table}${this._joins} ${this._wheres}${this._groupBy}${this._having}${this._orderBy} LIMIT ? OFFSET ?`;
+
+    const baseSql = `
+      FROM ${escapeTableReference(this.table)}
+      ${this._joins}
+      ${this._wheres}
+    `;
+
+    const sql = `
+      SELECT ${this._select}
+      ${baseSql}
+      ${this._groupBy}
+      ${this._having}
+      ${this._orderBy}
+      LIMIT ? OFFSET ?
+    `;
+
     const values = [...this._values, perPage, offset];
-    const runner = this.conn || db;
+    const runner = this.conn || getDefaultDb();
+
     const [data] = await runner.query(sql, values);
 
     const countSql = this._groupBy
-      ? `SELECT COUNT(*) AS total FROM (SELECT 1 FROM ${this.table}${this._joins} ${this._wheres}${this._groupBy}${this._having}) AS _cnt`
-      : `SELECT COUNT(*) AS total FROM ${this.table}${this._joins} ${this._wheres}${this._having}`;
-    const [countResult] = await runner.query(countSql, this._values);
-    const total = countResult[0]?.total || 0;
+      ? `
+        SELECT COUNT(*) AS total
+        FROM (
+          SELECT 1
+          ${baseSql}
+          ${this._groupBy}
+          ${this._having}
+        ) AS _cnt
+      `
+      : `
+        SELECT COUNT(*) AS total
+        ${baseSql}
+        ${this._having}
+      `;
+
+    const [countResult] = await runner.query(
+      countSql,
+      this._values
+    );
+
+    const total = Number(countResult[0]?.total || 0);
     const lastPage = Math.ceil(total / perPage);
 
     this._reset();
-    return { data, total, page, perPage, lastPage };
+
+    return {
+      data,
+      total,
+      page,
+      perPage,
+      lastPage
+    };
   }
-  /*async paginate(page = 1, perPage = 10) {
-    const offset = (page - 1) * perPage;
-    const sql = `SELECT ${this._select} FROM ${this.table}${this._joins} ${this._wheres}${this._groupBy}${this._having}${this._orderBy} LIMIT ? OFFSET ?`;
-    const values = [...this._values, perPage, offset];
-    const runner = this.conn || db;
-    const [data] = await runner.query(sql, values);
-
-    const countSql = `SELECT COUNT(*) AS total FROM ${this.table}${this._joins} ${this._wheres}${this._groupBy}${this._having}`;
-    const [countResult] = await runner.query(countSql, this._values);
-    const total = countResult[0]?.total || 0;
-    const lastPage = Math.ceil(total / perPage);
-
-    this._reset();
-    return { data, total, page, perPage, lastPage };
-  }*/
 
   /*───────────────────────────
   │ COUNT / SUM / AVG  / MIN / MAX
   ───────────────────────────*/
 
   async count(column = '*') {
-    this._select = `COUNT(${column}) AS total`;
-    const runner = this.conn || db;
-    const [rows] = await runner.query(this._buildSQL(), this._values);
-    this._reset();
-    return rows[0]?.total || 0;
+    return aggregateQuery(this, 'COUNT', column, 'total');
   }
 
   async sum(column) {
-    this._select = `SUM(${column}) AS total`;
-    const runner = this.conn || db;
-    const [rows] = await runner.query(this._buildSQL(), this._values);
-    this._reset();
-    return rows[0]?.total || 0;
+    return aggregateQuery(this, 'SUM', column, 'total');
   }
 
   async avg(column) {
-    this._select = `AVG(${column}) AS average`;
-    const runner = this.conn || db;
-    const [rows] = await runner.query(this._buildSQL(), this._values);
-    this._reset();
-    return rows[0]?.average || 0;
+    return aggregateQuery(this, 'AVG', column, 'average');
+  }
+
+  async min(column) {
+    return aggregateQuery(this, 'MIN', column, 'minimum');
+  }
+
+  async max(column) {
+    return aggregateQuery(this, 'MAX', column, 'maximum');
   }
 
   /*─────── TRANSACTIONS ──────────
@@ -529,49 +925,118 @@ class Model {
     /* ---------- INSERT ---------- */
   async insert(data = {}) {
     const cols = Object.keys(data);
+
+    if (!cols.length) {
+      throw new Error('insert() membutuhkan data');
+    }
+
+    const safeCols = cols.map(escapeIdentifier);
     const vals = Object.values(data);
-    const ph   = cols.map(() => '?').join(', ');
-    const sql  = `INSERT INTO ${this.table} (${cols.join(', ')}) VALUES (${ph})`;
-    const runner = this.conn || db;
+    const ph = cols.map(() => '?').join(', ');
+
+    const sql = `
+      INSERT INTO ${escapeTableReference(this.table)}
+      (${safeCols.join(', ')})
+      VALUES (${ph})
+    `;
+
+    const runner = this.conn || getDefaultDb();
     const [res] = await runner.query(sql, vals);
 
-    // Audit
     await this._logAudit('insert', {
       record_id: res.insertId,
       after: data
     });
+
     this._reset();
+
     return res.insertId;
   }
 
   /* ---------- BULK INSERT ---------- */
   async insertMany(rows = []) {
     if (!Array.isArray(rows) || rows.length === 0) return 0;
+
     const cols = Object.keys(rows[0]);
+
+    if (!cols.length) {
+      throw new Error('insertMany membutuhkan kolom');
+    }
+
+    for (const row of rows) {
+      if (
+        Object.keys(row).length !== cols.length ||
+        cols.some(col => !Object.hasOwn(row, col))
+      ) {
+        throw new Error('Struktur kolom setiap row harus sama');
+      }
+    }
+
+    const safeCols = cols.map(escapeIdentifier);
     const phRow = `(${cols.map(() => '?').join(', ')})`;
     const phAll = rows.map(() => phRow).join(', ');
-    const vals  = rows.flatMap(obj => cols.map(c => obj[c]));
-    const sql   = `INSERT INTO ${this.table} (${cols.join(', ')}) VALUES ${phAll}`;
-    const runner = this.conn || db;
+    const vals = rows.flatMap(row => cols.map(col => row[col]));
+
+    const sql = `
+      INSERT INTO ${escapeTableReference(this.table)}
+      (${safeCols.join(', ')})
+      VALUES ${phAll}
+    `;
+
+    const runner = this.conn || getDefaultDb();
     const [res] = await runner.query(sql, vals);
-    return res.affectedRows;          // jumlah data tersimpan
+
+    await this._logAudit('insertMany', {
+      after: rows
+    });
+
+    return res.affectedRows;
   }
 
   /* ---------- INSERT or UPDATE (UPSERT) ---------- */
   async insertUpdate(data = {}, conflictCols = []) {
-    const insertId = await this.insert(data);
-    const updateCols = Object.keys(data)
-      .filter(c => !conflictCols.includes(c))
-      .map(c => `${c}=VALUES(${c})`)
-      .join(', ');
-    if (!updateCols) return insertId;
     const cols = Object.keys(data);
-    const ph   = cols.map(() => '?').join(', ');
-    const sql  = `INSERT INTO ${this.table} (${cols.join(', ')}) VALUES (${ph}) 
-                  ON DUPLICATE KEY UPDATE ${updateCols}`;
-    const runner = this.conn || db;              
-    await runner.query(sql, Object.values(data));
-    return insertId;
+
+    if (!cols.length) {
+      throw new Error('insertUpdate membutuhkan data');
+    }
+
+    const safeCols = cols.map(escapeIdentifier);
+
+    const updateCols = cols.filter(
+      col => !conflictCols.includes(col)
+    );
+
+    const updates = updateCols.map(col => {
+      const safeCol = escapeIdentifier(col);
+      return `${safeCol} = VALUES(${safeCol})`;
+    });
+
+    // Jika semua kolom masuk conflictCols,
+    // gunakan no-op update agar tetap valid sebagai UPSERT.
+    if (!updates.length) {
+      const safeCol = safeCols[0];
+      updates.push(`${safeCol} = ${safeCol}`);
+    }
+
+    const ph = cols.map(() => '?').join(', ');
+
+    const sql = `
+      INSERT INTO ${escapeTableReference(this.table)}
+      (${safeCols.join(', ')})
+      VALUES (${ph})
+      ON DUPLICATE KEY UPDATE ${updates.join(', ')}
+    `;
+
+    const runner = this.conn || getDefaultDb();
+    const [result] = await runner.query(sql, Object.values(data));
+
+    await this._logAudit('insertUpdate', {
+      record_id: result.insertId || null,
+      after: data
+    });
+
+    return result;
   }
 
   /* ---------- BULK UPSERT ---------- */                     
@@ -584,71 +1049,167 @@ class Model {
   async upsertMany(rows = [], updateCols = []) {
     if (!Array.isArray(rows) || rows.length === 0) return 0;
 
-    const cols   = Object.keys(rows[0]);
-    const phRow  = `(${cols.map(() => '?').join(', ')})`;
-    const phAll  = rows.map(() => phRow).join(', ');
-    const vals   = rows.flatMap(r => cols.map(c => r[c]));
+    const cols = Object.keys(rows[0]);
 
-    // kalau updateCols belum ditentukan, update semua kecuali kolom pertama (anggap PK)
-    if (updateCols.length === 0) updateCols = cols.slice(1);
+    if (!cols.length) {
+      throw new Error('upsertMany membutuhkan kolom');
+    }
 
-    const updates = updateCols.map(c => `${c}=VALUES(${c})`).join(', ');
+    for (const row of rows) {
+      if (
+        Object.keys(row).length !== cols.length ||
+        cols.some(col => !Object.hasOwn(row, col))
+      ) {
+        throw new Error('Struktur kolom setiap row harus sama');
+      }
+    }
 
-    const sql = `INSERT INTO ${this.table} (${cols.join(', ')}) VALUES ${phAll}
-                ON DUPLICATE KEY UPDATE ${updates}`;
-    const runner = this.conn || db;
+    if (!updateCols.length) {
+      updateCols = cols.slice(1);
+    }
+
+    const invalidCols = updateCols.filter(
+      col => !cols.includes(col)
+    );
+
+    if (invalidCols.length) {
+      throw new Error('updateCols berisi kolom yang tidak tersedia');
+    }
+
+    const safeCols = cols.map(escapeIdentifier);
+
+    const updates = updateCols.map(col => {
+      const safeCol = escapeIdentifier(col);
+      return `${safeCol} = VALUES(${safeCol})`;
+    });
+
+    if (!updates.length) {
+      const safeCol = safeCols[0];
+      updates.push(`${safeCol} = ${safeCol}`);
+    }
+
+    const phRow = `(${cols.map(() => '?').join(', ')})`;
+    const phAll = rows.map(() => phRow).join(', ');
+    const vals = rows.flatMap(row => cols.map(col => row[col]));
+
+    const sql = `
+      INSERT INTO ${escapeTableReference(this.table)}
+      (${safeCols.join(', ')})
+      VALUES ${phAll}
+      ON DUPLICATE KEY UPDATE ${updates.join(', ')}
+    `;
+
+    const runner = this.conn || getDefaultDb();
     const [res] = await runner.query(sql, vals);
-    return res.affectedRows;      // insert + update rows (MySQL behaviour)
+
+    await this._logAudit('upsertMany', {
+      after: rows
+    });
+
+    return res.affectedRows;
   }
 
 
   /* ---------- UPDATE ---------- */
   async update(data = {}) {
-    if (!this._wheres) throw new Error('update() membutuhkan where()!');
-    // Audit Before
-    const before = await this.clone().first();
-    //update
-    const sql = `UPDATE ${this.table} SET ${Object.keys(data).map(k => `${k}=?`).join(', ')} ${this._wheres}`;
+    if (!this._wheres) {
+      throw new Error('update() membutuhkan where()!');
+    }
+
+    const cols = Object.keys(data);
+
+    if (!cols.length) {
+      throw new Error('update() membutuhkan data');
+    }
+
+    const safeCols = cols.map(escapeIdentifier);
+
+    const before = await this.clone().get();
+
+    const setClause = safeCols
+      .map(col => `${col} = ?`)
+      .join(', ');
+
+    const sql = `
+      UPDATE ${escapeTableReference(this.table)}
+      SET ${setClause}
+      ${this._wheres}
+    `;
+
     const vals = [...Object.values(data), ...this._values];
-    const runner = this.conn || db;
+
+    const runner = this.conn || getDefaultDb();
     const [res] = await runner.query(sql, vals);
 
-    // Audit
+    const after = before.map(row => ({
+      ...row,
+      ...data
+    }));
+
     await this._logAudit('update', {
-      record_id: before?.id || null,
+      record_id: before.length === 1
+        ? before[0].id || null
+        : null,
       before,
-      after: { ...before, ...data }
+      after
     });
 
     this._reset();
+
     return res.affectedRows;
   }
 
   /* ---------- DELETE ---------- */
   async delete() {
-    if (!this._wheres) throw new Error('delete() membutuhkan where()!');
+    if (!this._wheres) {
+      throw new Error('delete() membutuhkan where()!');
+    }
+
     const before = await this.clone().get();
 
-    const sql = `DELETE FROM ${this.table} ${this._wheres}`;
-    const runner = this.conn || db;   
+    const sql = `
+      DELETE FROM ${escapeTableReference(this.table)}
+      ${this._wheres}
+    `;
+
+    const runner = this.conn || getDefaultDb();
     const [res] = await runner.query(sql, this._values);
 
-    // Audit
     await this._logAudit('delete', {
-      record_id: before[0]?.id || null,
+      record_id: before.length === 1
+        ? before[0].id || null
+        : null,
       before
     });
+
     this._reset();
+
     return res.affectedRows;
   }
 
   /* ---------- INCREMENT / DECREMENT ---------- */            // 🔹 NEW
   async increment(column, amount = 1) {
-    if (!this._wheres) throw new Error('increment() membutuhkan where()!');
-    const sql   = `UPDATE ${this.table} SET ${column} = ${column} + ? ${this._wheres}`;
-    const vals  = [amount, ...this._values];
-    const runner = this.conn || db;
+    if (!this._wheres) {
+      throw new Error('increment() membutuhkan where()!');
+    }
+
+    if (!Number.isFinite(Number(amount))) {
+      throw new TypeError('Amount harus berupa angka valid');
+    }
+
+    const safeColumn = escapeIdentifier(column);
+
+    const sql = `
+      UPDATE ${escapeTableReference(this.table)}
+      SET ${safeColumn} = ${safeColumn} + ?
+      ${this._wheres}
+    `;
+
+    const vals = [Number(amount), ...this._values];
+    const runner = this.conn || getDefaultDb();
+
     const [res] = await runner.query(sql, vals);
+
     this._reset();
     return res.affectedRows;
   }
@@ -666,11 +1227,14 @@ class Model {
     return this;
   }
 
-  async _logAudit(action, { record_id = null, before = null, after = null } = {}) {
+  async _logAudit(
+    action,
+    { record_id = null, before = null, after = null } = {}
+  ) {
     if (!this._auditTable) return;
 
     const data = {
-      table_name: this.table,
+      table_name: escapeTableReference(this.table),
       action,
       record_id,
       before_data: before ? JSON.stringify(before) : null,
@@ -680,57 +1244,46 @@ class Model {
     };
 
     const cols = Object.keys(data);
-    const ph   = cols.map(() => '?').join(', ');
-    const sql  = `INSERT INTO ${this._auditTable} (${cols.join(', ')}) VALUES (${ph})`;
+    const safeTable = escapeTableReference(this._auditTable);
+    const safeCols = cols.map(escapeIdentifier);
+    const placeholders = cols.map(() => '?').join(', ');
+
+    const sql = `
+      INSERT INTO ${safeTable}
+      (${safeCols.join(', ')})
+      VALUES (${placeholders})
+    `;
+
+    const runner = this.conn || getDefaultDb();
 
     try {
-      const runner = this.conn || db;
       await runner.query(sql, Object.values(data));
     } catch (err) {
-      // Jika tabel tidak ada, buat audit_log secara otomatis
-      if (err.message.includes("doesn't exist") || err.message.includes("ER_NO_SUCH_TABLE")) {
-        console.warn('[Audit_log table missing] Creating table...');
+      const missingTable =
+        err.code === 'ER_NO_SUCH_TABLE' ||
+        err.errno === 1146;
 
-        await db.query(`
-          CREATE TABLE IF NOT EXISTS ${this._auditTable} (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            table_name VARCHAR(50),
-            action CHAR(250),
-            record_id VARCHAR(36),
-            before_data JSON,
-            after_data JSON,
-            user_id CHAR(36),
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-          )
-        `);
+      if (!missingTable) throw err;
 
-        // Coba simpan ulang setelah berhasil membuat
-        const runner = this.conn || db;
-        await runner.query(sql, Object.values(data));
-      } else {
-        console.warn('[Audit_log skipped]', err.message);
-      }
+      await runner.query(`
+        CREATE TABLE IF NOT EXISTS ${safeTable} (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          table_name VARCHAR(255),
+          action VARCHAR(250),
+          record_id VARCHAR(36),
+          before_data JSON,
+          after_data JSON,
+          user_id CHAR(36),
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
+      await runner.query(sql, Object.values(data));
     }
   }
 
 
-  /*───────────────────────────
-  │ EXISTS – boolean cepat 
-  ───────────────────────────*/
-  async exists() {
-    const clone = this.clone().select('1').limit(1);
-    const [r]   = await (clone.conn||db).query(clone._buildSQL(), clone._values);
-    return r.length > 0;
-  }
-
-  /*───────────────────────────
-  │ PLUCK – ambil satu kolom semua baris 
-  ───────────────────────────*/
-  async pluck(column) {
-    const rows = await this.select(column).get();
-    return rows.map(r => r[column]);
-  }
-
+  
   /*──────── RESET ─────────*/  
   _reset() {
     this._select = '*';
